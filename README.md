@@ -60,9 +60,3 @@ Escribe la IP de Debian seguida de `:8765`. Usa **Consultar en vivo** y elige **
 
 Todos los clientes reciben la misma lectura más reciente. El servidor toma una lectura aproximadamente cada cinco segundos. Si todavía no se ha generado una captura, responde con HTTP 503. Las mediciones de latencia corresponden a sondas desde la misma VM hacia SSH y Apache.
 
-## Comprobación para la entrega
-
-1. Abre tres clientes y consulta la API en paralelo. Verifica que cada cliente pueda seleccionar ambos servicios.
-2. Guarda una captura desde un cliente e impórtala en otro. Comprueba que las métricas y la fecha coinciden. Para probar el aviso, usa una copia de la captura y establece `disco.ocupado_pct` en 90.
-3. Desde la consola de la VM, detén Apache con `sudo systemctl stop apache2`. Al actualizarse la lectura, el cliente avisará de la caída y seguirá mostrando las métricas de SSH. Restaura Apache con `sudo systemctl start apache2`.
-4. Interrumpe el acceso a la API para comprobar que el cliente informa del error y mantiene visible la fecha de la última lectura disponible.
