@@ -1,0 +1,21 @@
+[Unit]
+Description=API de monitoreo de OpenSSH y Apache
+Wants=network-online.target dbus.socket
+After=network-online.target dbus.socket
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/default/monitor-servicios
+ExecStart=/usr/bin/python3 /opt/monitor-servicios/servidor.py --host ${MONITOR_HOST}
+User=prograred-monitor
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RemoveIPC=yes
+RestrictSUIDSGID=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
