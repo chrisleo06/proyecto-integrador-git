@@ -1,10 +1,13 @@
-"""Cliente de escritorio para Windows y Debian."""
+#"""Cliente de escritorio para Windows y Debian."""
 
 import json
+import socket
 from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPException
+from datetime import datetime, timezone
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 from tkinter import filedialog, messagebox
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -12,7 +15,75 @@ from urllib.request import urlopen
 
 import ttkbootstrap as ttk
 
-from captura import SERVICIOS, leer_captura
+from captura import PUERTOS_SERVICIOS, SERVICIOS, leer_captura
+
+
+TIEMPO_LIMITE_SONDA = 2
+
+
+def medir_ssh(host, puerto):
+    inicio = perf_counter()
+    try:
+        with socket.create_connection((host, puerto), timeout=TIEMPO_LIMITE_SONDA) as conexion:
+            latencia_tcp = round((perf_counter() - inicio) * 1000, 1)
+            with conexion.makefile("rb") as lector:
+                if lector.readline(256).startswith(b"SSH-"):
+                    return latencia_tcp
+    except OSError:
+        pass
+    return None
+
+
+def medir_apache(host, puerto):
+    conexion = HTTPConnection(host, puerto, timeout=TIEMPO_LIMITE_SONDA)
+    try:
+        inicio = perf_counter()
+        conexion.connect()
+        latencia_tcp = round((perf_counter() - inicio) * 1000, 1)
+        conexion.request("HEAD", "/")
+        with conexion.getresponse() as respuesta:
+            return respuesta.status, latencia_tcp
+    except (HTTPException, OSError):
+        return None, None
+    finally:
+        conexion.close()
+
+
+def completar_captura(captura, host, latencia_api):
+    ssh = captura["servicios"]["ssh"]
+    apache = captura["servicios"]["apache"]
+    puertos = PUERTOS_SERVICIOS if captura["version"] == 1 else {
+        nombre: captura["servicios"][nombre]["puerto"] for nombre in SERVICIOS
+    }
+    puerto_ssh, puerto_apache = puertos["ssh"], puertos["apache"]
+    latencia_ssh = medir_ssh(host, puerto_ssh)
+    codigo_apache, latencia_apache = medir_apache(host, puerto_apache)
+    return {
+        "version": 2,
+        "capturada_en": captura["capturada_en"],
+        "disco": captura["disco"],
+        "medicion_red": {
+            "origen": "cliente",
+            "destino": host,
+            "medida_en": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "latencia_api_ms": latencia_api,
+        },
+        "servicios": {
+            "ssh": {
+                "estado": ssh["estado"],
+                "puerto": puerto_ssh,
+                "responde": latencia_ssh is not None,
+                "latencia_ms": latencia_ssh,
+            },
+            "apache": {
+                "estado": apache["estado"],
+                "puerto": puerto_apache,
+                "responde": latencia_apache is not None,
+                "latencia_ms": latencia_apache,
+                "codigo_http": codigo_apache,
+            },
+        },
+    }
 
 
 def consultar_captura(direccion):
@@ -32,11 +103,16 @@ def consultar_captura(direccion):
     destino = f"{url.scheme}://{url.netloc}"
     if url.port is None:
         destino += ":8765"
+    inicio = perf_counter()
     try:
+        # Esta ruta se conserva en la API corregida y en la versión ya instalada.
         with urlopen(f"{destino}/api/v1/captura", timeout=4) as respuesta:
-            return leer_captura(respuesta)
+            captura = leer_captura(respuesta, solo_estado=True)
     except HTTPError as error:
+        error.close()
         raise ValueError(f"El servidor respondió con HTTP {error.code}.") from error
+    latencia_api = round((perf_counter() - inicio) * 1000, 1)
+    return completar_captura(captura, url.hostname, latencia_api)
 
 
 def evaluar_avisos(captura, nombre):
@@ -58,8 +134,8 @@ class Cliente:
     def __init__(self, ventana):
         self.ventana = ventana
         ventana.title("Monitor de servicios")
-        ventana.geometry("680x445")
-        ventana.minsize(610, 400)
+        ventana.geometry("680x480")
+        ventana.minsize(610, 440)
 
         self.ejecutor = ThreadPoolExecutor(max_workers=1)
         self.pendiente = None
@@ -148,12 +224,23 @@ class Cliente:
         disco = self.captura["disco"]
         latencia = valores["latencia_ms"]
         libre = disco["disponible_bytes"] / (1024 ** 3)
+        medicion = self.captura.get("medicion_red")
         lineas = [
-            f"Captura — {self.captura['capturada_en']}",
+            f"Lectura de Debian — {self.captura['capturada_en']}",
             f"Estado en Debian — {valores['estado']}",
-            f"Respuesta local del servicio — {'Sí' if valores['responde'] else 'No'}",
-            f"Latencia — {f'{latencia:g} ms' if latencia is not None else 'Sin medición'}",
         ]
+        if medicion:
+            host = medicion["destino"]
+            direccion = f"[{host}]" if ":" in host else host
+            lineas.append(f"Sonda desde el cliente → {direccion}:{valores['puerto']}")
+            etiqueta_latencia = "Latencia de conexión TCP"
+        else:
+            lineas.append("Sonda local en Debian (captura anterior)")
+            etiqueta_latencia = "Latencia de la sonda local"
+        lineas.append(f"Respuesta del servicio — {'Sí' if valores['responde'] else 'No'}")
+        lineas.append(f"{etiqueta_latencia} — {f'{latencia:g} ms' if latencia is not None else 'Sin medición'}")
+        if medicion:
+            lineas.append(f"Consulta a la API desde el cliente — {medicion['latencia_api_ms']:g} ms")
         if nombre == "apache":
             lineas.append(f"Código HTTP — {valores['codigo_http'] or 'Sin respuesta'}")
         lineas.append(f"Disco del servidor — {disco['ocupado_pct']:g} % ocupado · {libre:.1f} GiB disponibles")

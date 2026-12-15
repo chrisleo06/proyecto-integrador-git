@@ -1,19 +1,16 @@
-"""API de solo lectura para monitorear OpenSSH y Apache en Debian."""
+#"""API de solo lectura para monitorear OpenSSH y Apache en Debian."""
 
 import argparse
-import http.client
 import json
 import logging
 import shutil
-import socket
 import subprocess
 from datetime import datetime, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
-from time import perf_counter
 
-from captura import SERVICIOS
+from captura import PUERTOS_SERVICIOS, SERVICIOS
 
 
 TIEMPO_LIMITE = 2
@@ -54,38 +51,10 @@ def estado_unidad(servicio):
     return estado
 
 
-def medir_ssh(puerto):
-    inicio = perf_counter()
-    try:
-        with socket.create_connection(("127.0.0.1", puerto), timeout=TIEMPO_LIMITE) as conexion:
-            with conexion.makefile("rb") as lector:
-                saludo = lector.readline(256)
-        if saludo.startswith(b"SSH-"):
-            return round((perf_counter() - inicio) * 1000, 1)
-    except OSError:
-        pass
-    return None
-
-
-def medir_apache(puerto):
-    inicio = perf_counter()
-    conexion = http.client.HTTPConnection("127.0.0.1", puerto, timeout=TIEMPO_LIMITE)
-    try:
-        conexion.request("HEAD", "/")
-        with conexion.getresponse() as respuesta:
-            return respuesta.status, round((perf_counter() - inicio) * 1000, 1)
-    except (http.client.HTTPException, OSError):
-        return None, None
-    finally:
-        conexion.close()
-
-
 def generar_captura(puerto_ssh, puerto_apache):
     disco = shutil.disk_usage("/")
-    latencia_ssh = medir_ssh(puerto_ssh)
-    codigo_apache, latencia_apache = medir_apache(puerto_apache)
     return {
-        "version": 1,
+        "version": 2,
         "capturada_en": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "disco": {
             "total_bytes": disco.total,
@@ -95,14 +64,11 @@ def generar_captura(puerto_ssh, puerto_apache):
         "servicios": {
             "ssh": {
                 "estado": estado_unidad("ssh"),
-                "responde": latencia_ssh is not None,
-                "latencia_ms": latencia_ssh,
+                "puerto": puerto_ssh,
             },
             "apache": {
                 "estado": estado_unidad("apache"),
-                "responde": latencia_apache is not None,
-                "latencia_ms": latencia_apache,
-                "codigo_http": codigo_apache,
+                "puerto": puerto_apache,
             },
         },
     }
@@ -136,8 +102,11 @@ class Peticiones(BaseHTTPRequestHandler):
 
     def do_GET(self):
         ruta = self.path.partition("?")[0]
-        rutas = {"/api/v1/captura": None}
-        rutas.update({f"/api/v1/servicios/{nombre}": nombre for nombre in SERVICIOS})
+        # El instalador original comprueba los estados en /api/v1/captura.
+        if ruta.startswith("/api/v1/"):
+            ruta = "/api/v2/" + ruta.removeprefix("/api/v1/")
+        rutas = {"/api/v2/captura": None}
+        rutas.update({f"/api/v2/servicios/{nombre}": nombre for nombre in SERVICIOS})
         if ruta not in rutas:
             self.enviar_json(404, {"error": "No existe el recurso solicitado."})
             return
@@ -162,14 +131,16 @@ class Peticiones(BaseHTTPRequestHandler):
 
 def main():
     opciones = argparse.ArgumentParser(description=__doc__)
-    opciones.add_argument("--host", default="127.0.0.1")
+    opciones.add_argument("--host", required=True, help="Dirección de la VM donde escucha la API.")
     opciones.add_argument("--puerto", type=int, default=8765)
-    opciones.add_argument("--puerto-ssh", type=int, default=22)
-    opciones.add_argument("--puerto-apache", type=int, default=80)
+    opciones.add_argument("--puerto-ssh", type=int, default=PUERTOS_SERVICIOS["ssh"])
+    opciones.add_argument("--puerto-apache", type=int, default=PUERTOS_SERVICIOS["apache"])
     opciones.add_argument("--intervalo", type=int, default=5)
     args = opciones.parse_args()
     if args.intervalo < 1:
         opciones.error("El intervalo mínimo es un segundo.")
+    if any(not 1 <= puerto <= 65535 for puerto in (args.puerto, args.puerto_ssh, args.puerto_apache)):
+        opciones.error("Los puertos deben estar entre 1 y 65535.")
     with API((args.host, args.puerto), args.puerto_ssh, args.puerto_apache, args.intervalo) as api:
         api.colector.start()
         try:
